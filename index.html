@@ -226,6 +226,9 @@
             
             <!-- Mouse Only Controls (Hidden on Home screen) -->
             <div id="mouse-controls" class="hidden-screen flex gap-2">
+                <button onclick="toggleSound()" id="sound-toggle-btn" class="mouse-only-btn bg-white/90 text-green-800 font-bold px-3 py-1.5 md:px-4 md:py-2 rounded-lg md:rounded-xl text-sm md:text-lg border-2 border-green-300 shadow-md">
+                    🔊
+                </button>
                 <button onclick="pauseGame()" class="mouse-only-btn bg-yellow-400 text-yellow-900 font-bold px-3 py-1.5 md:px-4 md:py-2 rounded-lg md:rounded-xl text-sm md:text-lg border-2 border-yellow-500 shadow-md">
                     ⏸️ หยุดพัก
                 </button>
@@ -437,6 +440,7 @@
         // Dwell Click Variables
         let currentHoveredElement = null;
         let hoverStartTime = 0;
+        let lastTickBucket = -1;
         const DWELL_THRESHOLD = 2000; // 2 seconds to click
 
         function onResults(results) {
@@ -506,10 +510,18 @@
                         cursorElement.classList.add('cursor-loading');
                         cursorElement.innerText = '⏳';
 
+                        // Rising-pitch tick feedback as the dwell charges up
+                        const bucket = Math.floor(progress * 10);
+                        if (bucket > lastTickBucket) {
+                            lastTickBucket = bucket;
+                            playDwellTick(progress);
+                        }
+
                         if (progress >= 1) {
                             // Dwell Time Reached -> Trigger Click
                             arTarget.classList.add('disabled'); // Prevent double trigger
                             if(fillEl) fillEl.style.width = `0%`; // Reset fill
+                            playSelectConfirm();
                             handleARAction(arTarget);
                             resetDwell();
                         }
@@ -518,6 +530,7 @@
                         resetDwell();
                         currentHoveredElement = arTarget;
                         hoverStartTime = Date.now();
+                        playHoverStart();
                     }
                 } else {
                     // Not hovering any AR button
@@ -536,6 +549,7 @@
                 if (fillEl) fillEl.style.width = '0%';
                 currentHoveredElement = null;
             }
+            lastTickBucket = -1;
             cursorElement.classList.remove('cursor-loading');
             cursorElement.innerText = '✋';
         }
@@ -562,9 +576,116 @@
             height: 720
         });
         
-        camera.start().catch(err => {
+        camera.start().then(() => {
+            initAudio();
+        }).catch(err => {
             alert("กรุณาอนุญาตกล้องเพื่อเล่นเกมแบบ AR");
         });
+
+        // --- STREAMING_CHUNK: Sound Engine (Web Audio API, synthesized - no external files needed) ---
+        let audioCtx = null;
+        let soundEnabled = true;
+
+        function initAudio() {
+            if (!soundEnabled) return;
+            if (!audioCtx) {
+                try {
+                    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                } catch (e) {
+                    console.warn('Web Audio API not supported', e);
+                }
+            } else if (audioCtx.state === 'suspended') {
+                audioCtx.resume();
+            }
+        }
+
+        function toggleSound() {
+            soundEnabled = !soundEnabled;
+            const btn = document.getElementById('sound-toggle-btn');
+            if (btn) btn.innerText = soundEnabled ? '🔊' : '🔇';
+            if (soundEnabled) initAudio();
+        }
+
+        function playTone(freq, duration, type, volume, delay) {
+            if (!soundEnabled || !audioCtx) return;
+            type = type || 'sine';
+            volume = volume === undefined ? 0.3 : volume;
+            delay = delay || 0;
+            const startTime = audioCtx.currentTime + delay;
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.type = type;
+            osc.frequency.setValueAtTime(freq, startTime);
+            gain.gain.setValueAtTime(0.0001, startTime);
+            gain.gain.linearRampToValueAtTime(volume, startTime + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+            osc.start(startTime);
+            osc.stop(startTime + duration + 0.05);
+        }
+
+        function playDwellTick(progress) {
+            // Rising pitch tick while a hand "charges" a button - builds excitement
+            const freq = 380 + progress * 480;
+            playTone(freq, 0.07, 'square', 0.1);
+        }
+
+        function playHoverStart() {
+            playTone(320, 0.09, 'sine', 0.12);
+        }
+
+        function playSelectConfirm() {
+            // Satisfying two-note "pop" when a dwell-select completes
+            playTone(650, 0.08, 'square', 0.22, 0);
+            playTone(950, 0.12, 'square', 0.18, 0.07);
+        }
+
+        function playStartSound() {
+            // Rising whoosh chime to kick things off
+            playTone(392.00, 0.12, 'sine', 0.25, 0);
+            playTone(523.25, 0.12, 'sine', 0.25, 0.1);
+            playTone(659.25, 0.22, 'sine', 0.3, 0.2);
+        }
+
+        function playCorrectSound() {
+            // Bright ascending arpeggio - C5, E5, G5, C6
+            playTone(523.25, 0.15, 'triangle', 0.3, 0);
+            playTone(659.25, 0.15, 'triangle', 0.3, 0.12);
+            playTone(783.99, 0.15, 'triangle', 0.3, 0.24);
+            playTone(1046.50, 0.32, 'triangle', 0.35, 0.36);
+        }
+
+        function playWrongSound() {
+            // Gentle descending tone - informative, not harsh (elderly-friendly)
+            playTone(330, 0.18, 'sawtooth', 0.16, 0);
+            playTone(247, 0.28, 'sawtooth', 0.16, 0.15);
+        }
+
+        function playNextSound() {
+            playTone(494, 0.1, 'sine', 0.2, 0);
+            playTone(659, 0.12, 'sine', 0.22, 0.08);
+        }
+
+        function playCompleteFanfare(finalScore) {
+            if (finalScore >= 8) {
+                // Triumphant fanfare
+                const notes = [523.25, 659.25, 783.99, 1046.50, 783.99, 1046.50, 1318.51];
+                notes.forEach((f, i) => playTone(f, 0.22, 'triangle', 0.3, i * 0.15));
+            } else if (finalScore >= 5) {
+                const notes = [523.25, 659.25, 783.99, 1046.50];
+                notes.forEach((f, i) => playTone(f, 0.25, 'triangle', 0.3, i * 0.16));
+            } else {
+                // Encouraging, upbeat (not sad) two-note nudge
+                playTone(440.00, 0.2, 'sine', 0.25, 0);
+                playTone(523.25, 0.32, 'sine', 0.3, 0.2);
+            }
+        }
+
+        // Unlock audio on any real user gesture too (mouse/touch), since AR
+        // dwell-selects are synthetic and some browsers require a real gesture.
+        document.addEventListener('touchstart', initAudio, { once: true, passive: true });
+        document.addEventListener('click', initAudio, { once: true });
 
 
         // --- STREAMING_CHUNK: Game Logic & Action Router ---
@@ -579,12 +700,15 @@
             setTimeout(() => { element.style.transform = "scale(1)"; }, 150);
 
             if (action === 'start') {
+                playStartSound();
                 startQuiz();
             } else if (action === 'select') {
                 selectOption(parseInt(value));
             } else if (action === 'next') {
+                playNextSound();
                 nextQuestion();
             } else if (action === 'restart') {
+                playStartSound();
                 startQuiz();
             }
         }
@@ -696,6 +820,11 @@
 
             // Show feedback clearly
             setTimeout(() => {
+                if (isCorrect) {
+                    playCorrectSound();
+                } else {
+                    playWrongSound();
+                }
                 showFeedback(isCorrect, qData.explanation);
             }, 800);
         }
@@ -781,6 +910,8 @@
                 msgEl.className = "text-lg md:text-2xl font-bold text-orange-800 bg-orange-100 py-3 md:py-4 px-4 md:px-6 rounded-xl md:rounded-2xl border-2 md:border-4 border-orange-300";
                 emojiEl.innerText = "💪📚";
             }
+
+            playCompleteFanfare(score);
         }
 
         // --- Mouse Only Controls (Pause / Quit) ---
