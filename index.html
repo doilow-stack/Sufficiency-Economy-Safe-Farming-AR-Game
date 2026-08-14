@@ -1,0 +1,830 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>เกม AR เศรษฐกิจพอเพียงและการปลูกผักปลอดภัย</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Google Fonts -->
+    <link href="https://fonts.googleapis.com/css2?family=Mali:wght@600;700&display=swap" rel="stylesheet">
+    
+    <!-- MediaPipe Libraries for Hand Tracking & Drawing -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1640029074/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/hands.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils@0.3.1620248257/drawing_utils.js" crossorigin="anonymous"></script>
+
+    <style>
+        body {
+            font-family: 'Mali', cursive;
+            background-color: #111;
+            margin: 0;
+            overflow: hidden; 
+            color: #1f2937;
+            touch-action: none;
+        }
+
+        /* Camera Feed Background */
+        #camera-video, #output-canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            object-fit: cover;
+            transform: scaleX(-1);
+        }
+
+        #camera-video {
+            z-index: 0;
+        }
+
+        /* Canvas for drawing hand landmarks */
+        #output-canvas {
+            z-index: 1;
+            pointer-events: none; /* ให้คลิกทะลุไปโดนปุ่มได้ */
+        }
+
+        /* Semi-transparent App Container: lowered opacity + lighter blur so the
+           player's face stays visible behind the UI at all times */
+        #app-container {
+            background: rgba(255, 255, 255, 0.25);
+            backdrop-filter: blur(3px);
+            -webkit-backdrop-filter: blur(3px);
+            z-index: 10;
+        }
+
+        /* Make the inner "solid" white/green cards translucent too so the
+           camera feed shows through the whole interface, not just the edges */
+        #app-container .bg-white {
+            background-color: rgba(255, 255, 255, 0.55) !important;
+        }
+        #app-container .bg-green-50 {
+            background-color: rgba(240, 253, 244, 0.55) !important;
+        }
+        #app-container .bg-blue-100 {
+            background-color: rgba(219, 234, 254, 0.6) !important;
+        }
+        #app-container .bg-green-100 {
+            background-color: rgba(220, 252, 231, 0.6) !important;
+        }
+        #app-container .bg-orange-100 {
+            background-color: rgba(255, 237, 213, 0.6) !important;
+        }
+        #app-container header.bg-gradient-to-r {
+            background-image: linear-gradient(to right, rgba(22,163,74,0.75), rgba(4,120,87,0.75));
+        }
+
+        /* Overlays (pause/quit) keep a bit more opacity for readability while
+           still letting the camera peek through */
+        #pause-overlay, #quit-overlay {
+            background-color: rgba(0, 0, 0, 0.55) !important;
+        }
+        #feedback-popup {
+            background-color: rgba(0, 0, 0, 0.35) !important;
+        }
+        #feedback-card {
+            background-color: rgba(255, 255, 255, 0.6) !important;
+        }
+        #quit-overlay > div {
+            background-color: rgba(255, 255, 255, 0.7) !important;
+        }
+
+        /* AR Cursor (Big Hand for Elderly) */
+        #ar-cursor {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 60px;
+            height: 60px;
+            background: rgba(255, 255, 255, 0.9);
+            border: 4px solid #4ADE80;
+            border-radius: 50%;
+            pointer-events: none; /* Must be none so elementFromPoint works */
+            z-index: 9999;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 30px;
+            box-shadow: 0 0 20px rgba(74, 222, 128, 0.8);
+            transition: transform 0.1s ease-out, background-color 0.3s;
+            transform: translate(-50%, -50%);
+        }
+
+        @media (min-width: 768px) {
+            #ar-cursor {
+                width: 80px;
+                height: 80px;
+                font-size: 40px;
+            }
+        }
+
+        .cursor-loading {
+            background: rgba(74, 222, 128, 0.4) !important;
+            border-color: #166534 !important;
+            transform: translate(-50%, -50%) scale(1.1) !important;
+        }
+
+        /* AR Interactive Button Styles */
+        .ar-button {
+            position: relative;
+            overflow: hidden;
+            /* Disable standard mouse text selection to prevent mess */
+            user-select: none;
+        }
+
+        /* The loading bar inside the button */
+        .dwell-fill {
+            position: absolute;
+            left: 0;
+            top: 0;
+            height: 100%;
+            width: 0%;
+            background-color: rgba(74, 222, 128, 0.4);
+            pointer-events: none;
+            z-index: 1;
+            transition: width 0.1s linear;
+        }
+
+        /* Button content needs to sit above the dwell fill */
+        .ar-button-content {
+            position: relative;
+            z-index: 2;
+        }
+
+        .hidden-screen { display: none !important; }
+        
+        .fade-in { animation: fadeIn 0.4s ease-out; }
+        
+        @keyframes fadeIn {
+            from { opacity: 0; transform: scale(0.95); }
+            to { opacity: 1; transform: scale(1); }
+        }
+
+        /* Pulse animation for important elements */
+        .pulse-slow {
+            animation: pulse 2s infinite;
+        }
+        @keyframes pulse {
+            0%, 100% { transform: scale(1); }
+            50% { transform: scale(1.02); }
+        }
+        
+        .loader {
+            border: 8px solid #f3f3f3;
+            border-top: 8px solid #4ADE80;
+            border-radius: 50%;
+            width: 60px;
+            height: 60px;
+            animation: spin 1s linear infinite;
+        }
+        @media (min-width: 768px) {
+            .loader { width: 80px; height: 80px; }
+        }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+
+        /* Style for Mouse-only buttons */
+        .mouse-only-btn {
+            cursor: pointer;
+            transition: transform 0.1s;
+        }
+        .mouse-only-btn:active {
+            transform: scale(0.9);
+        }
+    </style>
+</head>
+<body class="h-[100dvh] w-screen flex flex-col items-center justify-center relative overflow-hidden">
+
+    <!-- Camera Background -->
+    <video id="camera-video" autoplay playsinline></video>
+    
+    <!-- Canvas for Hand Skeleton Drawing -->
+    <canvas id="output-canvas"></canvas>
+    
+    <!-- AR Cursor -->
+    <div id="ar-cursor" class="hidden">✋</div>
+
+    <!-- Initialization / Loading Screen -->
+    <div id="screen-loading" class="absolute inset-0 z-50 bg-green-900/95 flex flex-col items-center justify-center text-white p-6 text-center">
+        <div class="loader mb-6"></div>
+        <h2 class="text-2xl md:text-4xl font-bold mb-4">กำลังเปิดกล้อง...</h2>
+        <p class="text-green-200 text-lg md:text-2xl max-w-lg leading-relaxed">
+            ระบบใช้กล้องเพื่อจับการเคลื่อนไหวของมือ<br>กรุณากด <b>"อนุญาต" (Allow)</b> เมื่อระบบขอสิทธิ์
+        </p>
+    </div>
+
+    <!-- Main Game Container -->
+    <div id="app-container" class="w-full h-full max-w-2xl shadow-2xl sm:h-[95dvh] sm:rounded-[3rem] sm:border-8 sm:border-white/50 flex flex-col relative overflow-hidden hidden-screen">
+        
+        <!-- App Header (Shows Mouse-only controls during quiz) -->
+        <header class="bg-gradient-to-r from-green-600 to-emerald-700 p-3 md:p-4 text-white text-center shadow-md shrink-0 relative z-20 flex justify-between items-center border-b-2 md:border-b-4 border-green-800">
+            <div class="flex-1 text-left">
+                <h1 class="text-lg md:text-2xl font-bold drop-shadow-md">🌱 เกม AR วัยเก๋า</h1>
+            </div>
+            
+            <!-- Mouse Only Controls (Hidden on Home screen) -->
+            <div id="mouse-controls" class="hidden-screen flex gap-2">
+                <button onclick="pauseGame()" class="mouse-only-btn bg-yellow-400 text-yellow-900 font-bold px-3 py-1.5 md:px-4 md:py-2 rounded-lg md:rounded-xl text-sm md:text-lg border-2 border-yellow-500 shadow-md">
+                    ⏸️ หยุดพัก
+                </button>
+                <button onclick="quitGame()" class="mouse-only-btn bg-red-500 text-white font-bold px-3 py-1.5 md:px-4 md:py-2 rounded-lg md:rounded-xl text-sm md:text-lg border-2 border-red-600 shadow-md">
+                    ❌ ออก
+                </button>
+            </div>
+        </header>
+
+        <!-- Content Area -->
+        <div id="content-area" class="p-4 md:p-6 flex-grow flex flex-col relative overflow-y-auto overflow-x-hidden min-h-0 w-full">
+            
+            <!-- 1. Home Screen -->
+            <div id="screen-home" class="flex-1 flex flex-col items-center justify-center text-center fade-in w-full">
+                
+                <h2 class="text-2xl md:text-4xl font-bold text-green-800 mb-4 md:mb-6 drop-shadow-sm">พร้อมเรียนรู้หรือยัง?</h2>
+                
+                <div class="bg-white border-2 md:border-4 border-green-400 p-4 md:p-6 rounded-2xl md:rounded-[2rem] mb-6 w-full shadow-lg">
+                    <h2 class="text-xl md:text-3xl font-bold text-green-700 mb-3 md:mb-4">วิธีเล่นสำหรับวัยเก๋า 👵👴</h2>
+                    <div class="text-left text-gray-800 text-base md:text-2xl space-y-2 md:space-y-4 mb-2 md:mb-4 font-bold bg-green-50 p-3 md:p-4 rounded-xl">
+                        <p class="flex items-start gap-2 md:gap-3"><span>1.</span> <span>ยกมือขึ้นหน้ากล้อง (ให้เห็น ✋ ในจอ)</span></p>
+                        <p class="flex items-start gap-2 md:gap-3"><span>2.</span> <span>ขยับมือ เลื่อนเป้าหมายไปที่ปุ่ม</span></p>
+                        <p class="flex items-start gap-2 md:gap-3"><span>3.</span> <span class="text-red-600">แช่มือค้างไว้ 2 วินาที เพื่อเลือก!</span></p>
+                    </div>
+                </div>
+                
+                <!-- Big AR Button -->
+                <div class="ar-button pulse-slow bg-gradient-to-b from-green-500 to-green-700 text-white font-bold py-4 px-6 md:py-6 md:px-8 rounded-full md:rounded-[2rem] text-2xl md:text-3xl shadow-[0_6px_0_#166534] w-full max-w-sm mx-auto flex items-center justify-center overflow-hidden border-2 md:border-4 border-white mt-auto md:mt-0" data-action="start">
+                    <div class="dwell-fill"></div>
+                    <div class="ar-button-content flex items-center gap-3">
+                        <span class="text-3xl md:text-5xl">✋</span> เริ่มเล่นเลย!
+                    </div>
+                </div>
+            </div>
+
+            <!-- 2. Quiz Screen -->
+            <div id="screen-quiz" class="hidden-screen flex-1 flex flex-col min-h-0 w-full fade-in">
+                
+                <!-- Status Bar -->
+                <div class="flex justify-between items-center bg-white p-3 md:p-4 rounded-xl md:rounded-2xl mb-3 md:mb-5 border-2 md:border-4 border-gray-200 shadow-sm shrink-0">
+                    <div class="text-gray-700 font-bold text-sm md:text-2xl flex items-center">
+                        ข้อที่&nbsp;<span id="question-number" class="text-xl md:text-4xl text-blue-600 ml-1">1</span><span class="text-sm md:text-2xl text-gray-400">/10</span>
+                    </div>
+                    <div class="text-gray-700 font-bold text-sm md:text-2xl flex items-center gap-1 md:gap-2">
+                        คะแนน <span id="score-display" class="text-xl md:text-4xl text-orange-500 ml-1">0</span>
+                    </div>
+                </div>
+
+                <!-- Question Area -->
+                <div class="bg-green-50 p-4 md:p-6 rounded-xl md:rounded-[2rem] shadow-sm md:shadow-md border-2 md:border-4 border-green-300 mb-3 md:mb-5 shrink-0 text-center flex items-center justify-center min-h-[70px] md:min-h-[100px]">
+                    <h3 id="question-text" class="text-lg md:text-3xl font-bold text-gray-900 leading-snug md:leading-relaxed">
+                        กำลังโหลดคำถาม...
+                    </h3>
+                </div>
+
+                <!-- Options Area (Flex-1 allows it to fill space evenly without scrolling) -->
+                <div id="options-container" class="flex-1 flex flex-col justify-stretch md:justify-evenly gap-2 md:gap-4 relative z-20 min-h-0">
+                    <!-- Buttons generated by JS -->
+                </div>
+            </div>
+
+            <!-- 3. Result Screen -->
+            <div id="screen-result" class="hidden-screen flex-1 flex flex-col items-center justify-center text-center fade-in">
+                
+                <div id="result-emoji" class="text-6xl md:text-8xl mb-4 md:mb-6 z-10 drop-shadow-xl">🏆</div>
+                
+                <div class="bg-white p-6 md:p-8 rounded-3xl md:rounded-[3rem] shadow-xl md:shadow-2xl border-4 md:border-8 border-yellow-400 mb-6 md:mb-10 z-10 w-full relative">
+                    <h2 class="text-2xl md:text-4xl font-bold text-gray-800 mb-2 md:mb-4">คะแนนของคุณ</h2>
+                    <div class="text-6xl md:text-8xl font-bold text-green-600 mb-4 md:mb-6 drop-shadow-md">
+                        <span id="final-score">0</span><span class="text-3xl md:text-5xl text-gray-400">/10</span>
+                    </div>
+                    <p id="result-message" class="text-lg md:text-2xl font-bold text-blue-800 bg-blue-100 py-3 px-4 md:py-4 px-6 rounded-xl md:rounded-2xl border-2 md:border-4 border-blue-200 leading-relaxed">
+                        ยอดเยี่ยมมาก!
+                    </p>
+                </div>
+
+                <div class="ar-button bg-gradient-to-b from-blue-500 to-blue-700 text-white font-bold py-4 px-8 md:py-6 md:px-10 rounded-full md:rounded-[2rem] text-xl md:text-3xl shadow-[0_6px_0_#1e3a8a] w-full max-w-sm mx-auto flex items-center justify-center overflow-hidden border-2 md:border-4 border-white mt-auto md:mt-0" data-action="restart">
+                    <div class="dwell-fill"></div>
+                    <div class="ar-button-content flex items-center gap-3 md:gap-4">
+                        <span class="text-3xl md:text-4xl">🔄</span> เล่นอีกครั้ง
+                    </div>
+                </div>
+            </div>
+
+        </div> <!-- End Content Area -->
+
+        <!-- Feedback Popup -->
+        <div id="feedback-popup" class="absolute inset-0 bg-black/60 z-50 hidden flex-col items-center justify-center p-4 md:p-6 backdrop-blur-sm">
+            <div id="feedback-card" class="bg-white w-full max-w-lg rounded-3xl md:rounded-[3rem] p-6 md:p-8 shadow-2xl flex flex-col text-center border-4 md:border-8 border-green-400 transform transition-transform duration-300 scale-95">
+                
+                <div id="feedback-icon" class="text-6xl md:text-8xl mb-2 md:mb-4">✅</div>
+                <h4 id="feedback-title" class="font-bold text-2xl md:text-4xl mb-2 md:mb-4 text-green-700">ถูกต้อง!</h4>
+                <p id="feedback-desc" class="text-base md:text-2xl text-gray-800 leading-relaxed mb-6 md:mb-8 font-bold">คำอธิบาย...</p>
+                
+                <div class="ar-button bg-green-500 text-white font-bold py-4 px-6 md:py-6 md:px-8 rounded-full md:rounded-[2rem] text-xl md:text-3xl shadow-[0_6px_0_#166534] w-full flex items-center justify-center border-2 md:border-4 border-green-700 mt-auto" id="next-btn-ar" data-action="next">
+                    <div class="dwell-fill"></div>
+                    <div class="ar-button-content flex items-center gap-2 md:gap-3">
+                        <span class="text-3xl md:text-4xl">✋</span> ข้อต่อไป
+                    </div>
+                </div>
+            </div>
+        </div>
+        
+        <!-- Pause Menu Overlay -->
+        <div id="pause-overlay" class="absolute inset-0 bg-black/80 z-[60] hidden flex-col items-center justify-center p-6 backdrop-blur-md text-white text-center">
+            <h2 class="text-3xl md:text-5xl font-bold text-yellow-400 mb-6 md:mb-8">หยุดเกมชั่วคราว</h2>
+            <button onclick="resumeGame()" class="mouse-only-btn bg-green-500 hover:bg-green-600 text-white font-bold py-4 px-8 md:py-6 md:px-12 rounded-full md:rounded-[2rem] text-2xl md:text-4xl shadow-lg border-2 md:border-4 border-white mb-4 md:mb-6">
+                ▶️ เล่นต่อ
+            </button>
+            <p class="text-base md:text-xl text-gray-300">(ใช้เมาส์หรือนิ้วจิ้มเพื่อเล่นต่อ)</p>
+        </div>
+
+        <div id="quit-overlay" class="absolute inset-0 bg-black/80 z-[70] hidden flex-col items-center justify-center p-6 backdrop-blur-md text-center">
+            <div class="bg-white p-6 md:p-8 rounded-3xl md:rounded-[3rem] shadow-2xl max-w-sm w-full border-4 md:border-8 border-red-400">
+                <h2 class="text-2xl md:text-4xl font-bold text-gray-800 mb-4 md:mb-6">ต้องการออกหรือไม่?</h2>
+                <p class="text-base md:text-xl text-gray-600 mb-6 md:mb-8">คะแนนปัจจุบันจะถูกรีเซ็ตใหม่ทั้งหมด</p>
+                <div class="flex gap-3 md:gap-4 justify-center">
+                    <button onclick="cancelQuit()" class="mouse-only-btn flex-1 bg-gray-300 hover:bg-gray-400 text-gray-800 font-bold py-3 px-4 rounded-xl md:rounded-2xl text-lg md:text-2xl transition-colors shadow-sm">
+                        ยกเลิก
+                    </button>
+                    <button onclick="confirmQuit()" class="mouse-only-btn flex-1 bg-red-500 hover:bg-red-600 text-white font-bold py-3 px-4 rounded-xl md:rounded-2xl text-lg md:text-2xl shadow-md border-b-4 border-red-700 transition-colors">
+                        ตกลง
+                    </button>
+                </div>
+            </div>
+        </div>
+
+    </div>
+
+    <script>
+        // --- STREAMING_CHUNK: Quiz Data Setup ---
+        const quizData = [
+            {
+                question: "ปรัชญาเศรษฐกิจพอเพียง ประกอบด้วยอะไรบ้าง?",
+                options: ["2 ห่วง 3 เงื่อนไข", "3 ห่วง 2 เงื่อนไข", "4 ห่วง 1 เงื่อนไข", "3 ห่วง 3 เงื่อนไข"],
+                correctIndex: 1,
+                explanation: "หลักเศรษฐกิจพอเพียงคือ 3 ห่วง (พอประมาณ, มีเหตุผล, มีภูมิคุ้มกัน) และ 2 เงื่อนไข (ความรู้, คุณธรรม) ครับ"
+            },
+            {
+                question: "ปลูกผักกินเองในบ้าน ตรงกับหลักการใด?",
+                options: ["ความมีเหตุผล", "เงื่อนไขความรู้", "ความพอประมาณ", "เงื่อนไขคุณธรรม"],
+                correctIndex: 2,
+                explanation: "ความพอประมาณ คือปลูกพอกิน ช่วยประหยัดเงินในครอบครัวได้ดีมากเลยครับ"
+            },
+            {
+                question: "หัวใจสำคัญอันดับแรกในการปลูกผักคือข้อใด?",
+                options: ["การเตรียมดิน", "การรดน้ำเช้าเย็น", "การใส่ปุ๋ยเคมี", "การกางมุ้งกันแมลง"],
+                correctIndex: 0,
+                explanation: "การเตรียมดินคือหัวใจสำคัญ ดินร่วนซุยและมีอาหารดี พืชจะแข็งแรงและโตไวครับ"
+            },
+            {
+                question: "ข้อดีที่สุดของการทำ 'เกษตรปลอดสารพิษ' คืออะไร?",
+                options: ["ผักโตเร็วกว่าปกติ", "ไม่ต้องเหนื่อยถอนหญ้า", "สีสันสวยงามมาก", "ปลอดภัยต่อคนปลูกและคนกิน"],
+                correctIndex: 3,
+                explanation: "ไร้สารเคมี ทำให้ไม่มีสารตกค้าง ร่างกายแข็งแรงทั้งผู้ปลูกและลูกหลานที่ทานครับ"
+            },
+            {
+                question: "เราควรใช้อะไรบำรุงดินแทน 'ปุ๋ยเคมี'?",
+                options: ["น้ำส้มสายชู", "ปุ๋ยคอกหรือปุ๋ยหมัก", "เกลือ", "ขยะพลาสติก"],
+                correctIndex: 1,
+                explanation: "ปุ๋ยคอก (ขี้วัว ขี้ไก่) หรือปุ๋ยหมักจากเศษใบไม้ ช่วยให้ดินมีชีวิตและไม่เสียครับ"
+            },
+            {
+                question: "การเลือกปลูกผักให้ 'ตรงตามฤดูกาล' จัดอยู่ในหลักใด?",
+                options: ["ความมีเหตุผล", "ความพอประมาณ", "เงื่อนไขคุณธรรม", "ความประหยัด"],
+                correctIndex: 0,
+                explanation: "เราใช้ 'ความมีเหตุผล' คิดก่อนปลูกว่าหน้าฝนหรือหน้าหนาวควรปลูกอะไร ผักจะได้ไม่ป่วยง่ายครับ"
+            },
+            {
+                question: "วิธีไล่แมลงที่ปลอดภัยและประหยัด คือข้อใด?",
+                options: ["ซื้อยาฆ่าแมลง", "ใช้น้ำหมักสมุนไพร", "เผาขยะไล่แมลง", "ปล่อยให้กินจนหมด"],
+                correctIndex: 1,
+                explanation: "น้ำหมักจากสมุนไพรรสขมหรือเผ็ด เช่น สะเดา พริก ช่วยไล่แมลงได้ดีและประหยัดเงินครับ"
+            },
+            {
+                question: "ดินที่ดีสำหรับการปลูกผัก มีลักษณะอย่างไร?",
+                options: ["แข็งเป็นก้อน", "เป็นทรายร่วนๆ", "ร่วนซุย ระบายน้ำดี", "มีกลิ่นเหม็น"],
+                correctIndex: 2,
+                explanation: "ดินร่วนซุย น้ำและอากาศไหลผ่านได้ดี ทำให้รากพืชเดินสะดวกและหาอาหารเก่งครับ"
+            },
+            {
+                question: "การมี 'ภูมิคุ้มกันในตัวที่ดี' หมายถึงอะไร?",
+                options: ["กู้เงินมาทำเยอะๆ", "ฉีดยาฆ่าแมลงป้องกันไว้", "เตรียมน้ำสำรองและปลูกพืชหลายชนิด", "ปลูกผักชนิดเดียวทั้งสวน"],
+                correctIndex: 2,
+                explanation: "การเตรียมพร้อมรับมือภัยแล้งหรือราคาตกต่ำ ด้วยการปลูกผสมผสานและมีแหล่งน้ำสำรองครับ"
+            },
+            {
+                question: "ถ้าปลูกผักปลอดภัยจนเหลือกิน ควรทำอย่างไร?",
+                options: ["ทิ้งให้เน่าเสีย", "แบ่งปันเพื่อนบ้านและนำไปขาย", "เอาไปทิ้งน้ำ", "เก็บแช่ตู้เย็นไว้เป็นปี"],
+                correctIndex: 1,
+                explanation: "ตามหลักเศรษฐกิจพอเพียง เมื่อพอกินแล้ว ให้นำไป 'แบ่งปัน' และ 'ขาย' เพื่อเพิ่มรายได้ครับ"
+            }
+        ];
+
+        // --- Game State ---
+        let currentQuestionIndex = 0;
+        let score = 0;
+        let isAnswered = false;
+        let isPaused = false;
+
+        // --- STREAMING_CHUNK: MediaPipe Hands & AR Dwell Logic ---
+        const videoElement = document.getElementById('camera-video');
+        const canvasElement = document.getElementById('output-canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const cursorElement = document.getElementById('ar-cursor');
+        
+        let isCameraLoaded = false;
+        
+        // Dwell Click Variables
+        let currentHoveredElement = null;
+        let hoverStartTime = 0;
+        const DWELL_THRESHOLD = 2000; // 2 seconds to click
+
+        function onResults(results) {
+            
+            // ปรับขนาด Canvas ให้เท่ากับ Video ตลอดเวลา
+            if (canvasElement.width !== videoElement.videoWidth) {
+                canvasElement.width = videoElement.videoWidth;
+                canvasElement.height = videoElement.videoHeight;
+            }
+
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+            // วาดเส้นโครงกระดูกมือ (Hand Skeleton)
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                for (const landmarks of results.multiHandLandmarks) {
+                    drawConnectors(canvasCtx, landmarks, HAND_CONNECTIONS,
+                                 {color: '#4ADE80', lineWidth: 5}); // เส้นสีเขียว
+                    drawLandmarks(canvasCtx, landmarks, 
+                                {color: '#FFFFFF', lineWidth: 2, radius: 4}); // จุดสีขาว
+                }
+            }
+            
+            canvasCtx.restore();
+
+            if (isPaused) {
+                cursorElement.classList.add('hidden');
+                return;
+            }
+
+            if (!isCameraLoaded) {
+                document.getElementById('screen-loading').classList.add('hidden-screen');
+                document.getElementById('app-container').classList.remove('hidden-screen');
+                cursorElement.classList.remove('hidden');
+                isCameraLoaded = true;
+            }
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                cursorElement.classList.remove('hidden');
+                const landmarks = results.multiHandLandmarks[0]; 
+                
+                // Use Landmark 9 (Middle Finger MCP / Center of Hand) for stability
+                const palmCenter = landmarks[9]; 
+
+                // Mirror coordinates
+                const screenX = (1 - palmCenter.x) * window.innerWidth;
+                const screenY = palmCenter.y * window.innerHeight;
+
+                cursorElement.style.left = `${screenX}px`;
+                cursorElement.style.top = `${screenY}px`;
+
+                // Temporarily disable cursor interaction to find element underneath
+                const elementUnderCursor = document.elementFromPoint(screenX, screenY);
+                const arTarget = elementUnderCursor ? elementUnderCursor.closest('.ar-button') : null;
+
+                // Handle Dwell Logic
+                if (arTarget && !arTarget.classList.contains('disabled')) {
+                    if (currentHoveredElement === arTarget) {
+                        // Continue hovering
+                        const elapsed = Date.now() - hoverStartTime;
+                        let progress = Math.min(elapsed / DWELL_THRESHOLD, 1);
+                        
+                        // Update UI fill
+                        const fillEl = arTarget.querySelector('.dwell-fill');
+                        if(fillEl) fillEl.style.width = `${progress * 100}%`;
+                        
+                        cursorElement.classList.add('cursor-loading');
+                        cursorElement.innerText = '⏳';
+
+                        if (progress >= 1) {
+                            // Dwell Time Reached -> Trigger Click
+                            arTarget.classList.add('disabled'); // Prevent double trigger
+                            if(fillEl) fillEl.style.width = `0%`; // Reset fill
+                            handleARAction(arTarget);
+                            resetDwell();
+                        }
+                    } else {
+                        // New element hovered
+                        resetDwell();
+                        currentHoveredElement = arTarget;
+                        hoverStartTime = Date.now();
+                    }
+                } else {
+                    // Not hovering any AR button
+                    resetDwell();
+                }
+            } else {
+                // No hands detected
+                cursorElement.classList.add('hidden');
+                resetDwell();
+            }
+        }
+
+        function resetDwell() {
+            if (currentHoveredElement) {
+                const fillEl = currentHoveredElement.querySelector('.dwell-fill');
+                if (fillEl) fillEl.style.width = '0%';
+                currentHoveredElement = null;
+            }
+            cursorElement.classList.remove('cursor-loading');
+            cursorElement.innerText = '✋';
+        }
+
+        // Initialize MediaPipe
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/${file}`;
+        }});
+        
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.6, 
+            minTrackingConfidence: 0.6
+        });
+        
+        hands.onResults(onResults);
+
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 1280,
+            height: 720
+        });
+        
+        camera.start().catch(err => {
+            alert("กรุณาอนุญาตกล้องเพื่อเล่นเกมแบบ AR");
+        });
+
+
+        // --- STREAMING_CHUNK: Game Logic & Action Router ---
+
+        // Map data-action attributes to functions
+        function handleARAction(element) {
+            const action = element.getAttribute('data-action');
+            const value = element.getAttribute('data-index');
+
+            // Haptic/Visual feedback on action trigger
+            element.style.transform = "scale(0.95)";
+            setTimeout(() => { element.style.transform = "scale(1)"; }, 150);
+
+            if (action === 'start') {
+                startQuiz();
+            } else if (action === 'select') {
+                selectOption(parseInt(value));
+            } else if (action === 'next') {
+                nextQuestion();
+            } else if (action === 'restart') {
+                startQuiz();
+            }
+        }
+
+        // Block regular mouse clicks on AR buttons
+        document.addEventListener('click', (e) => {
+            if (e.target.closest('.ar-button')) {
+                e.preventDefault();
+                e.stopPropagation();
+            }
+        }, true);
+
+        function showScreen(screenId) {
+            document.getElementById('screen-home').classList.add('hidden-screen');
+            document.getElementById('screen-quiz').classList.add('hidden-screen');
+            document.getElementById('screen-result').classList.add('hidden-screen');
+            document.getElementById('mouse-controls').classList.add('hidden-screen');
+            
+            const target = document.getElementById(screenId);
+            target.classList.remove('hidden-screen');
+            
+            // Show mouse controls only during quiz
+            if (screenId === 'screen-quiz') {
+                document.getElementById('mouse-controls').classList.remove('hidden-screen');
+            }
+        }
+
+        function startQuiz() {
+            currentQuestionIndex = 0;
+            score = 0;
+            updateScoreDisplay();
+            hideFeedback();
+            showScreen('screen-quiz');
+            
+            // Re-enable start button
+            document.querySelector('[data-action="start"]').classList.remove('disabled');
+            document.querySelector('[data-action="restart"]').classList.remove('disabled');
+            
+            loadQuestion();
+        }
+
+        function loadQuestion() {
+            isAnswered = false;
+            const qData = quizData[currentQuestionIndex];
+            
+            document.getElementById('question-number').innerText = currentQuestionIndex + 1;
+            document.getElementById('question-text').innerText = qData.question;
+
+            const container = document.getElementById('options-container');
+            container.innerHTML = ''; 
+
+            qData.options.forEach((opt, index) => {
+                const div = document.createElement('div');
+                div.className = `ar-button flex-1 min-h-[50px] max-h-[100px] w-full bg-white text-gray-900 font-bold px-3 py-2 md:px-5 md:py-4 rounded-xl md:rounded-[2rem] text-left border-2 md:border-4 border-gray-300 shadow-[0_4px_0_rgba(156,163,175,1)] md:shadow-[0_6px_0_rgba(156,163,175,1)] flex items-center gap-2 md:gap-4 transition-colors duration-200`;
+                div.setAttribute('data-action', 'select');
+                div.setAttribute('data-index', index);
+                
+                div.innerHTML = `
+                    <div class="dwell-fill"></div>
+                    <div class="ar-button-content flex items-center gap-3 md:gap-4 w-full">
+                        <div class="w-10 h-10 md:w-14 md:h-14 rounded-full bg-green-100 text-green-700 flex items-center justify-center shrink-0 border-2 border-green-400 text-lg md:text-2xl shadow-inner">
+                            ${index + 1}
+                        </div>
+                        <span class="text-sm sm:text-base md:text-xl leading-snug md:leading-tight font-bold w-full">${opt}</span>
+                    </div>
+                `;
+                
+                container.appendChild(div);
+            });
+        }
+
+        function selectOption(selectedIndex) {
+            if (isAnswered) return;
+            isAnswered = true;
+
+            const qData = quizData[currentQuestionIndex];
+            const isCorrect = selectedIndex === qData.correctIndex;
+            const buttons = document.querySelectorAll('#options-container .ar-button');
+
+            buttons.forEach((btn, idx) => {
+                btn.classList.add('disabled'); // Disable all after answer
+                btn.style.boxShadow = 'none';
+                btn.style.transform = 'translateY(4px)';
+                
+                const contentText = btn.querySelector('.ar-button-content span');
+                const numberCircle = btn.querySelector('.ar-button-content div:first-child');
+                
+                if (idx === qData.correctIndex) {
+                    btn.classList.replace('bg-white', 'bg-green-500');
+                    btn.classList.replace('border-gray-300', 'border-green-700');
+                    contentText.classList.replace('text-gray-900', 'text-white');
+                    numberCircle.classList.replace('bg-green-100', 'bg-green-700');
+                    numberCircle.classList.replace('text-green-700', 'text-white');
+                } else if (idx === selectedIndex && !isCorrect) {
+                    btn.classList.replace('bg-white', 'bg-red-500');
+                    btn.classList.replace('border-gray-300', 'border-red-700');
+                    contentText.classList.replace('text-gray-900', 'text-white');
+                    numberCircle.classList.replace('bg-green-100', 'bg-red-700');
+                    numberCircle.classList.replace('text-green-700', 'text-white');
+                } else {
+                    btn.style.opacity = '0.4';
+                }
+            });
+
+            if (isCorrect) {
+                score++;
+                updateScoreDisplay();
+            }
+
+            // Show feedback clearly
+            setTimeout(() => {
+                showFeedback(isCorrect, qData.explanation);
+            }, 800);
+        }
+
+        // --- STREAMING_CHUNK: Feedback, Mouse Controls & Navigation ---
+        function updateScoreDisplay() {
+            document.getElementById('score-display').innerText = score;
+        }
+
+        function showFeedback(isCorrect, explanation) {
+            const popup = document.getElementById('feedback-popup');
+            const card = document.getElementById('feedback-card');
+            const icon = document.getElementById('feedback-icon');
+            const title = document.getElementById('feedback-title');
+            const desc = document.getElementById('feedback-desc');
+            const nextBtn = document.getElementById('next-btn-ar');
+
+            popup.classList.remove('hidden');
+            popup.classList.add('flex');
+            
+            // Re-enable next button
+            nextBtn.classList.remove('disabled');
+
+            if (isCorrect) {
+                icon.innerHTML = '🌟';
+                title.innerText = 'เก่งมากครับ!';
+                title.className = 'font-bold text-2xl md:text-4xl mb-2 md:mb-4 text-green-600';
+                card.className = 'bg-white w-full max-w-lg rounded-3xl md:rounded-[3rem] p-6 md:p-8 shadow-2xl flex flex-col text-center border-4 md:border-8 border-green-400 scale-100 transition-transform duration-300';
+                nextBtn.className = 'ar-button bg-green-500 text-white font-bold py-4 px-6 md:py-6 md:px-8 rounded-full md:rounded-[2rem] text-xl md:text-3xl shadow-[0_6px_0_#166534] w-full flex items-center justify-center border-2 md:border-4 border-green-700 mt-auto';
+            } else {
+                icon.innerHTML = '💡';
+                title.innerText = 'เรียนรู้กันใหม่นะ';
+                title.className = 'font-bold text-2xl md:text-4xl mb-2 md:mb-4 text-orange-600';
+                card.className = 'bg-white w-full max-w-lg rounded-3xl md:rounded-[3rem] p-6 md:p-8 shadow-2xl flex flex-col text-center border-4 md:border-8 border-orange-400 scale-100 transition-transform duration-300';
+                nextBtn.className = 'ar-button bg-orange-500 text-white font-bold py-4 px-6 md:py-6 md:px-8 rounded-full md:rounded-[2rem] text-xl md:text-3xl shadow-[0_6px_0_#c2410c] w-full flex items-center justify-center border-2 md:border-4 border-orange-700 mt-auto';
+            }
+
+            if (currentQuestionIndex === quizData.length - 1) {
+                nextBtn.querySelector('.ar-button-content').innerHTML = '<span class="text-3xl md:text-4xl">✋</span> ดูคะแนนรวม';
+            } else {
+                nextBtn.querySelector('.ar-button-content').innerHTML = '<span class="text-3xl md:text-4xl">✋</span> ข้อต่อไป';
+            }
+
+            desc.innerText = explanation;
+        }
+
+        function hideFeedback() {
+            const popup = document.getElementById('feedback-popup');
+            popup.classList.add('hidden');
+            popup.classList.remove('flex');
+            
+            // Reset hover state just in case
+            resetDwell();
+        }
+
+        function nextQuestion() {
+            hideFeedback();
+            currentQuestionIndex++;
+
+            if (currentQuestionIndex < quizData.length) {
+                loadQuestion();
+            } else {
+                showResults();
+            }
+        }
+
+        function showResults() {
+            showScreen('screen-result');
+            document.getElementById('final-score').innerText = score;
+            const msgEl = document.getElementById('result-message');
+            const emojiEl = document.getElementById('result-emoji');
+            
+            if (score >= 8) {
+                msgEl.innerText = "สุดยอดไปเลย! เป็นผู้เชี่ยวชาญการเกษตรตัวจริง!";
+                msgEl.className = "text-lg md:text-2xl font-bold text-green-800 bg-green-100 py-3 md:py-4 px-4 md:px-6 rounded-xl md:rounded-2xl border-2 md:border-4 border-green-300";
+                emojiEl.innerText = "👑🥬";
+            } else if (score >= 5) {
+                msgEl.innerText = "ทำได้ดีมากครับ! หมั่นทบทวนอีกนิดนะครับ";
+                msgEl.className = "text-lg md:text-2xl font-bold text-blue-800 bg-blue-100 py-3 md:py-4 px-4 md:px-6 rounded-xl md:rounded-2xl border-2 md:border-4 border-blue-300";
+                emojiEl.innerText = "👍🌱";
+            } else {
+                msgEl.innerText = "สู้ๆ นะครับ ลองเล่นใหม่อีกครั้งเพื่อความจำที่แม่นยำ!";
+                msgEl.className = "text-lg md:text-2xl font-bold text-orange-800 bg-orange-100 py-3 md:py-4 px-4 md:px-6 rounded-xl md:rounded-2xl border-2 md:border-4 border-orange-300";
+                emojiEl.innerText = "💪📚";
+            }
+        }
+
+        // --- Mouse Only Controls (Pause / Quit) ---
+        function pauseGame() {
+            isPaused = true;
+            document.getElementById('pause-overlay').classList.remove('hidden');
+            document.getElementById('pause-overlay').classList.add('flex');
+            resetDwell();
+        }
+
+        function resumeGame() {
+            isPaused = false;
+            document.getElementById('pause-overlay').classList.add('hidden');
+            document.getElementById('pause-overlay').classList.remove('flex');
+        }
+
+        // --- STREAMING_CHUNK: Custom Quit Modal Logic ---
+        function quitGame() {
+            isPaused = true; // Pause AR updates
+            document.getElementById('quit-overlay').classList.remove('hidden');
+            document.getElementById('quit-overlay').classList.add('flex');
+            resetDwell();
+        }
+
+        function confirmQuit() {
+            document.getElementById('quit-overlay').classList.add('hidden');
+            document.getElementById('quit-overlay').classList.remove('flex');
+            isPaused = false;
+            
+            // Reset state and go home
+            currentQuestionIndex = 0;
+            score = 0;
+            isAnswered = false;
+            hideFeedback();
+            showScreen('screen-home');
+            document.querySelector('[data-action="start"]').classList.remove('disabled');
+        }
+
+        function cancelQuit() {
+            document.getElementById('quit-overlay').classList.add('hidden');
+            document.getElementById('quit-overlay').classList.remove('flex');
+            isPaused = false;
+        }
+
+    </script>
+</body>
+</html>
